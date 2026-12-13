@@ -66,6 +66,114 @@ static inline void set_exponent_vector(
     }
 }
 
+/* An input polynomial may contain the same monomial more than once,
+ * e.g. x^2+x^2-2. Both terms get the same hash table index, and after
+ * sort_terms_* they are adjacent. The functions below sum the coefficients
+ * of adjacent equal monomials and remove the terms whose sum is zero, so
+ * that each monomial occurs at most once in a row: the linear algebra
+ * keeps only one coefficient per column otherwise. They update LENGTH
+ * and PRELOOP, the allocated arrays are not shrunk. */
+#define COMBINE_TERMS_FF(NAME, CF_T)                                    \
+static void NAME(CF_T *cf, hm_t *hm, const uint64_t fc)                 \
+{                                                                       \
+    hm_t *hmo       = hm + OFFSET;                                      \
+    const len_t len = hm[LENGTH];                                       \
+    len_t i, nt = 0;                                                    \
+    i = 0;                                                              \
+    while (i < len) {                                                   \
+        const hm_t h = hmo[i];                                          \
+        uint64_t c   = (uint64_t)cf[i];                                 \
+        for (++i; i < len && hmo[i] == h; ++i) {                        \
+            c = (c + (uint64_t)cf[i]) % fc;                             \
+        }                                                               \
+        if (c != 0) {                                                   \
+            cf[nt]  = (CF_T)c;                                          \
+            hmo[nt] = h;                                                \
+            nt++;                                                       \
+        }                                                               \
+    }                                                                   \
+    hm[LENGTH]  = nt;                                                   \
+    hm[PRELOOP] = nt % UNROLL;                                          \
+}
+
+COMBINE_TERMS_FF(combine_terms_ff_8, cf8_t)
+COMBINE_TERMS_FF(combine_terms_ff_16, cf16_t)
+COMBINE_TERMS_FF(combine_terms_ff_32, cf32_t)
+
+#undef COMBINE_TERMS_FF
+
+/* coefficients below 2^63, their sum does not overflow 64 bits */
+static void combine_terms_ff_64(cf64_t *cf, hm_t *hm, const uint64_t fc)
+{
+    hm_t *hmo       = hm + OFFSET;
+    const len_t len = hm[LENGTH];
+    len_t i = 0, nt = 0;
+    while (i < len) {
+        const hm_t h = hmo[i];
+        uint64_t c   = (uint64_t)cf[i];
+        for (++i; i < len && hmo[i] == h; ++i) {
+            c += (uint64_t)cf[i];
+            c -= (c >= fc) ? fc : 0;
+        }
+        if (c != 0) {
+            cf[nt]  = (cf64_t)c;
+            hmo[nt] = h;
+            nt++;
+        }
+    }
+    hm[LENGTH]  = nt;
+    hm[PRELOOP] = nt % UNROLL;
+}
+
+/* GF(16) resp. GF(256): the sum of two elements is the XOR of their
+ * bytes, see gf2_ext.c, it is the sum in GF(2) as well */
+static void combine_terms_gf2x(cf8_t *cf, hm_t *hm)
+{
+    hm_t *hmo       = hm + OFFSET;
+    const len_t len = hm[LENGTH];
+    len_t i = 0, nt = 0;
+    while (i < len) {
+        const hm_t h = hmo[i];
+        cf8_t c      = cf[i];
+        for (++i; i < len && hmo[i] == h; ++i) {
+            c ^= cf[i];
+        }
+        if (c != 0) {
+            cf[nt]  = c;
+            hmo[nt] = h;
+            nt++;
+        }
+    }
+    hm[LENGTH]  = nt;
+    hm[PRELOOP] = nt % UNROLL;
+}
+
+/* the coefficients of the removed terms are cleared */
+static void combine_terms_qq(mpz_t *cf, hm_t *hm)
+{
+    hm_t *hmo       = hm + OFFSET;
+    const len_t len = hm[LENGTH];
+    len_t i = 0, nt = 0;
+    while (i < len) {
+        const hm_t h = hmo[i];
+        if (nt != i) {
+            mpz_swap(cf[nt], cf[i]);
+        }
+        for (++i; i < len && hmo[i] == h; ++i) {
+            mpz_add(cf[nt], cf[nt], cf[i]);
+        }
+        if (mpz_sgn(cf[nt]) != 0) {
+            hmo[nt] = h;
+            nt++;
+        }
+    }
+    for (i = nt; i < len; ++i) {
+        mpz_clear(cf[i]);
+    }
+    hm[LENGTH]  = nt;
+    hm[PRELOOP] = nt % UNROLL;
+}
+
 /* note that depending on the input data we set the corresponding
  * function pointers for monomial resp. spair comparisons, taking
  * spairs by a given minimal property for symbolic preprocessing, etc. */
@@ -359,6 +467,7 @@ static len_t import_coefficients_gf2x(
             hm[PRELOOP]     = nt % UNROLL;
             bs->cf_8[ctr]   = cf;
             sort_terms_ff_8(&(bs->cf_8[ctr]), &(bs->hm[ctr]), bs->ht);
+            combine_terms_gf2x(bs->cf_8[ctr], bs->hm[ctr]);
             ctr++;
         }
         off +=  lens[i];
@@ -456,6 +565,7 @@ void import_input_data(
                         cf8[j-off]  =   (cf8_t)(cfs_ff[j] % fc);
                     }
                     sort_terms_ff_8(&(bs->cf_8[ctr]), &(bs->hm[ctr]), ht);
+                    combine_terms_ff_8(bs->cf_8[ctr], bs->hm[ctr], fc);
                     ctr++;
                 }
                 off +=  lens[i];
@@ -474,6 +584,7 @@ void import_input_data(
                         cf16[j-off] =   (cf16_t)(cfs_ff[j] % fc);
                     }
                     sort_terms_ff_16(&(bs->cf_16[ctr]), &(bs->hm[ctr]), ht);
+                    combine_terms_ff_16(bs->cf_16[ctr], bs->hm[ctr], fc);
                     ctr++;
                 }
                 off +=  lens[i];
@@ -492,6 +603,7 @@ void import_input_data(
                         cf32[j-off] =   (cf32_t)(cfs_ff[j] % fc);
                     }
                     sort_terms_ff_32(&(bs->cf_32[ctr]), &(bs->hm[ctr]), ht);
+                    combine_terms_ff_32(bs->cf_32[ctr], bs->hm[ctr], fc);
                     ctr++;
                 }
                 off +=  lens[i];
@@ -511,6 +623,7 @@ void import_input_data(
                         cf64[j-off] =   (cf64_t)c;
                     }
                     sort_terms_ff_64(&(bs->cf_64[ctr]), &(bs->hm[ctr]), ht);
+                    combine_terms_ff_64(bs->cf_64[ctr], bs->hm[ctr], fc);
                     ctr++;
                 }
                 off +=  lens[i];
@@ -543,6 +656,7 @@ void import_input_data(
                         mpz_mul(cfq[j-off], mul, *(cfs_qq[2*j]));
                     }
                     sort_terms_qq(&(bs->cf_qq[ctr]), &(bs->hm[ctr]), ht);
+                    combine_terms_qq(bs->cf_qq[ctr], bs->hm[ctr]);
                     ctr++;
                 }
                 off +=  lens[i];
@@ -551,6 +665,47 @@ void import_input_data(
             break;
         default:
             exit(1);
+    }
+    /* an input generator whose terms all cancel, e.g. x-x, is zero: when
+     * importing the input generators (invalid_gens is given) it is
+     * removed like the invalid ones, st->ngens is decreased accordingly */
+    if (invalid_gens != NULL) {
+        len_t nz = 0;
+        for (k = 0; k < ctr; ++k) {
+            hm = bs->hm[k];
+            if (hm[LENGTH] == 0) {
+                switch (st->ff_bits) {
+                    case 8:  free(bs->cf_8[k]);  break;
+                    case 16: free(bs->cf_16[k]); break;
+                    case 32: free(bs->cf_32[k]); break;
+                    case 64: free(bs->cf_64[k]); break;
+                    default: free(bs->cf_qq[k]); break;
+                }
+                free(hm);
+                continue;
+            }
+            if (nz != k) {
+                switch (st->ff_bits) {
+                    case 8:  bs->cf_8[nz]  = bs->cf_8[k];  break;
+                    case 16: bs->cf_16[nz] = bs->cf_16[k]; break;
+                    case 32: bs->cf_32[nz] = bs->cf_32[k]; break;
+                    case 64: bs->cf_64[nz] = bs->cf_64[k]; break;
+                    default: bs->cf_qq[nz] = bs->cf_qq[k]; break;
+                }
+                hm[COEFFS]  = nz;
+                bs->hm[nz]  = hm;
+            }
+            nz++;
+        }
+        if (nz < ctr) {
+            st->ngens_invalid += ctr - nz;
+            st->ngens         -= ctr - nz;
+            ctr                = nz;
+            if (st->ngens == 0) {
+                fprintf(ERRSTREAM, "All input generators are zero.\n");
+                exit(1);
+            }
+        }
     }
     /* maybe some input elements are invalid, so reset ngens here */
     ngens = ctr;

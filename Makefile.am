@@ -33,6 +33,8 @@ checkdiff       = \
 			  test/diff/diff_boolean-zeros-lex-random12.sh \
 			  test/diff/diff_bug-2nd-prime-bad.sh \
 			  test/diff/diff_bug-68.sh \
+			  test/diff/diff_bug-duplicate-monomials-31.sh \
+			  test/diff/diff_bug-duplicate-monomials-qq.sh \
 			  test/diff/diff_bug-empty-tracer.sh \
 			  test/diff/diff_bug-prob-sparse-dense-la.sh \
 			  test/diff/diff_bug-sparse-dense-la-qq.sh \
